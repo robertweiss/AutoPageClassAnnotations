@@ -9,7 +9,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
             'title' => 'Auto Page Class Annotations',
             'summary' =>
                 'Automatically adds PHPDoc Annotations for custom page classes when fields or fieldgroups are saved. Heavily based on AutoTemplateStubs by Robin Sallis',
-            'version' => '0.3.0',
+            'version' => '0.3.1',
             'author' => 'Robert Weiss',
             'href' => '',
             'icon' => 'code',
@@ -46,7 +46,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
      * Regex patterns for annotation insertion
      */
     private const REGEX_EXISTING_ANNOTATIONS = '/\/\*\* @AutoPageClassAnnotations[\s\S]*?\* @AutoPageClassAnnotations\s*\*\//s';
-    private const REGEX_PAGE_CLASS = '/^(\s*)((?:abstract\s+|final\s+)?class\s+\w+\s+extends\s+\w*Page.*)/m';
+    private const REGEX_PAGE_CLASS = '/^(\s*)((?:abstract\s+|final\s+)?class\s+\w+\s+extends\s+[\w\\\\]+.*)/m';
     private const REGEX_BLOCK_CLASS = '/^(\s*)((?:abstract\s+|final\s+)?class\s+\w+\s+extends\s+Block.*)/m';
 
     public function __construct() {
@@ -73,9 +73,9 @@ class AutoPageClassAnnotations extends WireData implements Module {
             'FieldtypeDatetime' => 'int|string',
             'FieldtypeEmail' => 'string',
             'FieldtypeFieldsetPage' => function (Field $field) {
-                $class_name = ucfirst($this->wire()->sanitizer->camelCase($field->name)).'Page';
+                $class_name = ucfirst($this->wire()->sanitizer->camelCase($field->name));
 
-                return "FieldsetPage|Repeater{$class_name}";
+                return "FieldsetPage|{$class_name}FieldsetPage";
             },
             'FieldtypeFile' => function (Field $field) {
                 switch ($field->outputFormat) {
@@ -124,12 +124,12 @@ class AutoPageClassAnnotations extends WireData implements Module {
             'FieldtypePageTitleLanguage' => 'string',
             'FieldtypePassword' => 'Password',
             'FieldtypeRepeater' => function (Field $field) {
-                $class_name = ucfirst($this->wire()->sanitizer->camelCase($field->name)) . 'Page';
-                return "RepeaterPageArray|Repeater{$class_name}[]";
+                $class_name = ucfirst($this->wire()->sanitizer->camelCase($field->name));
+                return "RepeaterPageArray|{$class_name}RepeaterPage[]";
             },
             'FieldtypeRepeaterMatrix' => function (Field $field) {
-                $class_name = ucfirst($this->wire()->sanitizer->camelCase($field->name)) . 'Page';
-                return "RepeaterMatrixPageArray|Repeater{$class_name}[]";
+                $class_name = ucfirst($this->wire()->sanitizer->camelCase($field->name));
+                return "RepeaterMatrixPageArray|{$class_name}RepeaterMatrixPage[]";
             },
             'FieldtypeTable' => 'TableRows',
             'FieldtypeSelector' => 'string',
@@ -149,6 +149,9 @@ class AutoPageClassAnnotations extends WireData implements Module {
             return;
         }
         foreach ($field->getTemplates() as $template) {
+            if (in_array($template->name, $this->skipTemplates)) {
+                continue;
+            }
             $this->generatePageClassAnnotation($template);
         }
     }
@@ -224,7 +227,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
 
         $classNameSuffix = 'Page';
         $className = $template->name;
-        if (str_starts_with($template->name, 'repeater')) {
+        if (str_starts_with($template->name, 'repeater_')) {
             $classNameSuffix = 'RepeaterPage';
             $className = str_replace('repeater_', '', $className);
         }
@@ -242,7 +245,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
 
         $filePath = $this->wire()->config->paths()->classes.$className.'.php';
         if (!is_file($filePath) || $this->wire()->files->fileGetContents($filePath) === '') {
-            $this->createPageClassFile($className, $template);
+            $this->createPageClassFile($className, $template, $isRepeaterMatrixPage);
         } elseif ($isRepeaterMatrixPage && is_file($filePath) && time() - filectime($filePath) <= self::REPEATER_MATRIX_FILE_TIME_THRESHOLD) {
             // If the pageClass is a RepeaterMatrix and the file was touched in the last three seconds,
             // we assume that it was created and has a wrong page class as we did not know if it was
@@ -261,7 +264,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
         }
     }
 
-    protected function createPageClassFile(string $className, Template $template): void {
+    protected function createPageClassFile(string $className, Template $template, bool $isRepeaterMatrixPage = false): void {
         $filePath = $this->wire()->config->paths()->classes.$className.'.php';
 
         // Validate className is not empty
@@ -275,8 +278,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
             $fileContent .= "declare(strict_types=1);\n\n";
         }
 
-        // Only add namespace if not Rockpagebuilder class
-        $fileContent .= (!str_contains($className, 'Rockpagebuilder')) ? "namespace ProcessWire;\n\n" : "\n\n";
+        $fileContent .= "namespace ProcessWire;\n\n";
 
         // Set classname this class is extending on
         $baseClassName = 'Page';
@@ -284,7 +286,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
             $baseClassName = $template->pageClass;
         }
         if (explode('_', $template->name)[0] === 'repeater') {
-            $baseClassName = 'RepeaterPage';
+            $baseClassName = $isRepeaterMatrixPage ? 'RepeaterMatrixPage' : 'RepeaterPage';
         }
 
         // Class declaration line
@@ -368,7 +370,7 @@ class AutoPageClassAnnotations extends WireData implements Module {
      * @param Template $template The template to generate annotations for
      * @return array{annotations: string, isRepeaterMatrix: bool} Annotation content and RepeaterMatrix flag
      */
-    private function buildAnnotationsContent(Template $template): array {
+    private function buildAnnotationsContent(Template $template, bool $namespaceTypes = false): array {
         $annotations = " * \n";
         $templateName = $template->name;
         if ($template->label) {
@@ -382,7 +384,8 @@ class AutoPageClassAnnotations extends WireData implements Module {
                 continue;
             }
             $fieldInfo = $this->buildFieldAnnotation($field, $template);
-            $annotations .= "\n * @property {$fieldInfo['returns']} \${$field->name} {$fieldInfo['label']}";
+            $returns = $namespaceTypes ? $this->namespaceTypes($fieldInfo['returns']) : $fieldInfo['returns'];
+            $annotations .= "\n * @property {$returns} \${$field->name} {$fieldInfo['label']}";
 
             // Check if the template is of base class RepeaterMatrix
             if ($field->name === 'repeater_matrix_type') {
@@ -403,12 +406,16 @@ class AutoPageClassAnnotations extends WireData implements Module {
      * @return void
      */
     private function handleRockPageBuilderAnnotation(Template $template): void {
-        // Extract block name from template name (rockpagebuilderblock-eventuals -> Eventuals)
-        $blockName = str_replace('rockpagebuilderblock-', '', $template->name);
-        $className = ucfirst($this->wire()->sanitizer->camelCase($blockName));
+        // Take the block class name from the template's pageClass (e.g. RockPageBuilderBlock\TextImage -> TextImage).
+        // Deriving it from the template name fails for multi-word blocks (rockpagebuilderblock-textimage -> Textimage).
+        // pageClass is still empty on the first save during Block::migrateInitial(); the next save handles it.
+        if (empty($template->pageClass)) {
+            return;
+        }
+        $className = wireClassName($template->pageClass);
 
-        // Build annotations using shared method
-        $annotationData = $this->buildAnnotationsContent($template);
+        // Block files live in the RockPageBuilderBlock namespace, so class types need the \ProcessWire\ namespace prefix
+        $annotationData = $this->buildAnnotationsContent($template, true);
         $annotations = $annotationData['annotations'];
 
         // Find the real Block class file in RockPageBuilder structure
@@ -421,6 +428,25 @@ class AutoPageClassAnnotations extends WireData implements Module {
                 $this->wire()->files->filePutContents($blockFilePath, $updatedContent);
             }
         }
+    }
+
+    /**
+     * Prefix class types with \ProcessWire\ so they resolve in files outside the ProcessWire namespace
+     * @param string $types Type string, e.g. "RepeaterPageArray|FooRepeaterPage[]"
+     * @return string Namespaced type string, e.g. "\ProcessWire\RepeaterPageArray|\ProcessWire\FooRepeaterPage[]"
+     */
+    private function namespaceTypes(string $types): string {
+        $builtinTypes = ['string', 'int', 'float', 'bool', 'array', 'mixed', 'null', 'false', 'true', 'object', 'callable', 'iterable'];
+        $namespaced = [];
+        foreach (explode('|', $types) as $type) {
+            $baseType = rtrim($type, '[]');
+            if ($baseType === '' || str_starts_with($baseType, '\\') || in_array(strtolower($baseType), $builtinTypes)) {
+                $namespaced[] = $type;
+            } else {
+                $namespaced[] = '\\ProcessWire\\' . $type;
+            }
+        }
+        return implode('|', $namespaced);
     }
 
     protected function generateAllPageClassAnnotations(): void {
